@@ -1,11 +1,158 @@
-"""Main receipt HTML parser."""
+"""Main receipt HTML parser.
+
+A note on ``total_price`` (IMPORTANT — a downstream ledger reads this field):
+
+``total_price`` is the amount actually **charged**, i.e. net of all discounts.
+That has always been its documented meaning, but until per-line discounts were
+parsed it silently equalled the gross total on every non-German receipt,
+because the discount detection was German-text-based ("Preisvorteil",
+"Rabatt", "zu zahlen") and matched nothing on e.g. Bulgarian receipts.  Every
+couponed trip was therefore overstated.
+
+The fields now are:
+
+``total_price``           what the card was charged  (gross - discounts)
+``total_price_gross``     sum of the printed line totals, before discounts
+``total_price_no_saving`` unchanged alias of ``total_price_gross`` (compat)
+``discount_total``        every discount on the receipt
+``lidlplus_saved_amount`` the Lidl Plus coupon share of that
+``sticker_discount_amount`` the in-store markdown share of that
+``total_price_source``    provenance of ``total_price``, for auditing
+
+Consumers that want the pre-discount figure must read ``total_price_gross``
+(or ``total_price_no_saving``) explicitly.
+"""
 
 import re
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 from bs4 import BeautifulSoup
 
 from .info_extractor import extract_basic_receipt_info_from_html
 from .items_extractor import extract_receipt_items_from_html
+from .money import to_float, to_str
+
+
+def _extract_charged_total(soup: BeautifulSoup) -> Tuple[Optional[float], Optional[str]]:
+    """Read the authoritative charged total from the receipt summary.
+
+    Lidl stamps the machine-readable ``data-receipt-total`` attribute (dotted
+    decimal, e.g. "51.77") on the summary total spans.  When present it beats
+    any arithmetic we could do ourselves.
+    """
+    for span in soup.find_all(attrs={"data-receipt-total": True}):
+        value = to_float(span.get("data-receipt-total"))
+        if value:
+            return value, "data-receipt-total"
+    return None, None
+
+
+def _sum_pfand_savings(soup: BeautifulSoup) -> float:
+    """Sum deposit returns (Pfandrückgabe) printed on a German receipt."""
+    pfand_savings = 0.0
+    try:
+        purchase_list = soup.find("span", class_="purchase_list")
+        if not purchase_list:
+            return 0.0
+        purchase_text = purchase_list.get_text()
+
+        # Explicit "Pfandrückgabe -1,50" lines.
+        for match in re.findall(r"Pfandrückgabe\s*(-?\d+,\d+)", purchase_text):
+            value = to_float(match)
+            if value is not None:
+                pfand_savings += abs(value)
+
+        # Otherwise look for calculation lines with a *negative* quantity —
+        # deposit returns appear as e.g. "-3 x 0,25".  Positive-quantity spans
+        # (regular items, kg weights like "0,248 x 3,55") must not match.
+        if pfand_savings == 0:
+            for qty_match, price_match in re.findall(
+                r"(-\d+)\s*x\s*(\d+,\d+)", purchase_text
+            ):
+                qty = to_float(qty_match)
+                price = to_float(price_match)
+                if qty is not None and price is not None:
+                    pfand_savings += abs(qty * price)
+    except Exception:
+        pass
+
+    return pfand_savings
+
+
+def _pfand_outside_items(soup: BeautifulSoup, receipt_data: Dict[str, Any]) -> float:
+    """Record deposit returns in ``saved_pfand``; return the part gross lacks.
+
+    A deposit return printed as a negative article line is already in the
+    gross total, so only what is *not* there may still be subtracted.
+    """
+    pfand_savings = _sum_pfand_savings(soup)
+    if pfand_savings <= 0:
+        return 0.0
+    receipt_data["saved_pfand"] = to_str(pfand_savings)
+    in_items = -sum(
+        min(to_float(item.get("line_total"), 0.0) or 0.0, 0.0)
+        for item in receipt_data["items"]
+    )
+    return max(round(pfand_savings - in_items, 2), 0.0)
+
+
+def _apply_structural_discounts(
+    receipt_data: Dict[str, Any], gross: float
+) -> float:
+    """Populate the discount fields from the per-item discounts.
+
+    Returns the total discount amount.
+    """
+    coupon_total = 0.0
+    markdown_total = 0.0
+    other_total = 0.0
+    sticker_pcts = []
+
+    for item in receipt_data["items"]:
+        for discount in item.get("discounts") or []:
+            amount = to_float(discount.get("amount"), 0.0) or 0.0
+            kind = discount.get("type")
+            if kind == "lidlplus_coupon":
+                coupon_total += amount
+            elif kind == "markdown":
+                markdown_total += amount
+                if discount.get("percent") is not None:
+                    sticker_pcts.append(discount["percent"])
+            else:
+                other_total += amount
+
+    discount_total = coupon_total + markdown_total + other_total
+
+    receipt_data["discount_total"] = to_str(discount_total) if discount_total else None
+    receipt_data["lidlplus_saved_amount"] = to_str(coupon_total) if coupon_total else None
+    # A float, as the text-based extraction has always stored it.
+    receipt_data["sticker_discount_amount"] = (
+        round(markdown_total, 2) if markdown_total else None
+    )
+    receipt_data["sticker_discount_pct"] = sticker_pcts
+    # "saved_amount" has always meant the non-Lidl-Plus savings.
+    regular = markdown_total + other_total
+    receipt_data["saved_amount"] = to_str(regular) if regular else None
+
+    return discount_total
+
+
+def _apply_legacy_savings(
+    soup: BeautifulSoup, receipt_data: Dict[str, Any], pfand_outside_items: float
+) -> float:
+    """Sum the savings found by the German text-based extraction.
+
+    Used only when the receipt HTML carries no ``span.discount`` markup.
+    ``saved_amount`` already includes the RABATT sticker amounts, so
+    ``sticker_discount_amount`` (their breakdown) is not added again.
+    """
+    total_savings = 0.0
+
+    for field in ("saved_amount", "lidlplus_saved_amount"):
+        value = to_float(receipt_data.get(field))
+        if value:
+            total_savings += value
+
+    return total_savings + pfand_outside_items
 
 
 def parse_receipt_html(
@@ -17,13 +164,14 @@ def parse_receipt_html(
     purchase_time: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Parse receipt HTML content to extract items and other data using the exact mechanisms from the provided code snippet.
+    Parse receipt HTML content to extract items, discounts and totals.
 
     Args:
         html_content: HTML content of the receipt (from ticket.htmlPrintedReceipt)
         receipt_id: Receipt ID
         receipt_date: Receipt date
-        total_amount: Total amount from API (might be 0)
+        total_amount: Total amount from API (0 on e.g. Bulgarian receipts,
+            where the HTML is the only source)
         store: Store name
         purchase_time: Time of purchase as "HH:MM", if known
 
@@ -32,113 +180,67 @@ def parse_receipt_html(
     """
     soup = BeautifulSoup(html_content, "html.parser")
 
-    # Extract basic receipt info using the exact logic from the provided code snippet
     receipt_data = extract_basic_receipt_info_from_html(
         soup, receipt_id, receipt_date, store, purchase_time
     )
-
-    # Extract items using the exact logic from the provided code snippet
     receipt_data["items"] = extract_receipt_items_from_html(soup)
 
-    # Calculate total from items (this is the price without any savings)
-    total_from_items = 0.0
-    for item in receipt_data.get("items", []):
-        try:
-            item_price = float(item.get("price", "0").replace(",", "."))
-            item_qty = float(item.get("quantity", "1").replace(",", "."))
-            line_total = item_price * item_qty
-            # Returns (e.g. "RETOURE Sodaw." -14,00 x -1) have a negative price
-            # and a negative quantity, but must lower the total
-            if item_price < 0 or item_qty < 0:
+    # Gross total = the sum of the *printed* line totals.  Recomputing from
+    # quantity * unit_price drifts on weighed items (see items_extractor).
+    gross = 0.0
+    for item in receipt_data["items"]:
+        line_total = to_float(item.get("line_total"))
+        if line_total is None:
+            qty = to_float(item.get("quantity"), 1.0) or 1.0
+            price = to_float(item.get("price"), 0.0) or 0.0
+            line_total = qty * price
+            # Returns (e.g. "RETOURE Sodaw." -14,00 x -1) have a negative
+            # price and a negative quantity, but must lower the total
+            if qty < 0 or price < 0:
                 line_total = -abs(line_total)
-            total_from_items += line_total
-        except (ValueError, AttributeError):
-            pass
+        gross += line_total
+    gross = round(gross, 2)
 
-    computed_paid = None
-    if total_from_items > 0:
-        receipt_data["total_price_no_saving"] = f"{total_from_items:.2f}".replace(
-            ".", ","
-        )
+    if gross > 0:
+        receipt_data["total_price_gross"] = to_str(gross)
+        # Kept as an alias so existing consumers keep working.
+        receipt_data["total_price_no_saving"] = to_str(gross)
 
-        # Extract savings to calculate final paid price
-        total_savings = 0.0
+    # Prefer the structural per-line discounts; fall back to the legacy
+    # German text heuristics only when the receipt has no discount markup.
+    has_discount_markup = bool(soup.find("span", class_="discount"))
+    pfand_extra = _pfand_outside_items(soup, receipt_data)
+    if has_discount_markup:
+        total_savings = _apply_structural_discounts(receipt_data, gross) + pfand_extra
+    else:
+        total_savings = _apply_legacy_savings(soup, receipt_data, pfand_extra)
 
-        # Add regular savings (Preisvorteil, Rabatt). This includes the sticker
-        # discounts (RABATT X%), so they are not added again.
-        if receipt_data.get("saved_amount"):
-            try:
-                saved_amount = float(receipt_data["saved_amount"].replace(",", "."))
-                total_savings += saved_amount
-            except (ValueError, AttributeError):
-                pass
+    # Establish what was actually charged, most trustworthy source first:
+    # the machine-readable total, then the API's totalAmount, then the
+    # printed "zu zahlen", and only then our own arithmetic.
+    charged, source = _extract_charged_total(soup)
+    if charged is None:
+        api_total = to_float(total_amount, 0.0)
+        if api_total:
+            charged, source = api_total, "api-total-amount"
+    if charged is None and receipt_data.get("total_price"):
+        # info_extractor's German "zu zahlen" line.
+        charged, source = to_float(receipt_data["total_price"]), "zu-zahlen"
+    if charged is None and gross > 0:
+        computed = round(gross - total_savings, 2)
+        if computed > 0:
+            charged, source = computed, "gross-minus-discounts"
 
-        # Add Lidl Plus savings
-        if receipt_data.get("lidlplus_saved_amount"):
-            try:
-                lidl_savings = float(
-                    receipt_data["lidlplus_saved_amount"].replace(",", ".")
-                )
-                total_savings += lidl_savings
-            except (ValueError, AttributeError):
-                pass
+    if charged is not None:
+        receipt_data["total_price"] = to_str(charged)
+        receipt_data["total_price_source"] = source
 
-        # Extract pfand savings from HTML
-        pfand_savings = 0.0
-        try:
-            purchase_list = soup.find("span", class_="purchase_list")
-            if purchase_list:
-                purchase_text = purchase_list.get_text()
-
-                # Look for Pfandrückgabe lines (format: "Pfandrückgabe" followed by amount)
-                # Use more specific regex to avoid matching calculation lines
-                pfand_matches = re.findall(
-                    r"Pfandrückgabe\s*(-?\d+,\d+)", purchase_text
-                )
-                for match in pfand_matches:
-                    try:
-                        pfand_val = float(match.replace(",", "."))
-                        pfand_savings += abs(
-                            pfand_val
-                        )  # Take absolute value since it's negative in receipt
-                    except (ValueError, AttributeError):
-                        pass
-
-                # If no direct Pfandrückgabe amount found, look for calculation lines
-                # with a *negative* integer quantity — pfand returns appear as e.g. "-3 x 0,25".
-                # Positive-quantity spans (regular items, kg weights like "0,248 x 3,55")
-                # must not be matched here.
-                if pfand_savings == 0:
-                    pfand_calc_matches = re.findall(
-                        r"(-\d+)\s*x\s*(\d+,\d+)", purchase_text
-                    )
-                    for qty_match, price_match in pfand_calc_matches:
-                        try:
-                            qty = float(qty_match)
-                            price = float(price_match.replace(",", "."))
-                            calculated_pfand = abs(qty * price)  # Take absolute value
-                            pfand_savings += calculated_pfand
-                        except (ValueError, AttributeError):
-                            pass
-        except:
-            pass
-
-        if pfand_savings > 0:
-            receipt_data["saved_pfand"] = f"{pfand_savings:.2f}".replace(".", ",")
-            total_savings += pfand_savings
-
-        # Paid price computed from items and savings
-        computed_paid = total_from_items - total_savings
-
-    # The amount actually paid: from the API, else "zu zahlen" on the receipt
-    # (already in total_price). Only if neither is there, use the computed one.
-    try:
-        api_total = float(total_amount or 0)
-    except (TypeError, ValueError):
-        api_total = 0.0
-    if api_total:
-        receipt_data["total_price"] = f"{api_total:.2f}".replace(".", ",")
-    elif receipt_data.get("total_price") is None and computed_paid and computed_paid > 0:
-        receipt_data["total_price"] = f"{computed_paid:.2f}".replace(".", ",")
+        # Cross-check: the parsed discounts should reconcile gross to charged.
+        if gross > 0 and abs((gross - total_savings) - charged) > 0.02:
+            print(
+                f"  Warnung: Bon {receipt_id}: Brutto {to_str(gross)} - Rabatte "
+                f"{to_str(total_savings)} = {to_str(round(gross - total_savings, 2))} "
+                f"weicht vom belasteten Betrag {to_str(charged)} ab"
+            )
 
     return receipt_data
