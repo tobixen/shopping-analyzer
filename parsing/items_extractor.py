@@ -269,13 +269,24 @@ def find_purchase_list(soup: BeautifulSoup) -> Tag:
 
 
 def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]:
-    """Extract items with their per-line discounts.
+    """Extract items with their per-line discounts."""
+    return extract_items_and_spans(soup)[0]
+
+
+def extract_items_and_spans(
+    soup: BeautifulSoup,
+) -> Tuple[List[Dict[str, Any]], List[Tag]]:
+    """Extract items, and the article spans that they were made from.
+
+    An article line without an id, description or unit price makes no item,
+    so its spans are not among those returned.
 
     Discounts are printed immediately after the article they reduce, so the
     spans are walked in document order and each discount group is attributed
     to the most recent article.
     """
     items: List[Dict[str, Any]] = []
+    item_spans: List[Tag] = []
     try:
         relevant_spans = [
             span
@@ -285,7 +296,7 @@ def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]
 
         if not any("article" in _span_classes(s) for s in relevant_spans):
             print("Keine Artikel-Spans gefunden")
-            return items
+            return items, item_spans
 
         # Each printed receipt line is one item (see _group_spans_into_items).
         groups = _group_spans_into_items(
@@ -384,6 +395,7 @@ def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]
                     item["tax_type"] = tax_type
 
                 items.append(item)
+                item_spans.extend(spans)
 
             except Exception as e:
                 print(f"Fehler beim Extrahieren eines Artikels: {e}")
@@ -391,4 +403,4 @@ def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]
     except Exception as e:
         print(f"Artikel nicht gefunden: {e}")
 
-    return items
+    return items, item_spans

@@ -24,11 +24,11 @@ Consumers that want the pre-discount figure must read ``total_price_gross``
 """
 
 import re
-from typing import Dict, Any, Optional, Tuple
-from bs4 import BeautifulSoup
+from typing import Dict, Any, List, Optional, Tuple
+from bs4 import BeautifulSoup, Tag
 
 from .info_extractor import extract_basic_receipt_info_from_html
-from .items_extractor import extract_receipt_items_from_html, find_purchase_list
+from .items_extractor import extract_items_and_spans, find_purchase_list
 from .money import to_float, to_str
 
 
@@ -46,53 +46,67 @@ def _extract_charged_total(soup: BeautifulSoup) -> Tuple[Optional[float], Option
     return None, None
 
 
-def _sum_pfand_savings(soup: BeautifulSoup) -> float:
-    """Sum deposit returns (Pfandrückgabe) printed on a German receipt."""
-    pfand_savings = 0.0
-    try:
-        purchase_list = soup.find("span", class_="purchase_list")
-        if not purchase_list:
-            return 0.0
-        purchase_text = purchase_list.get_text()
-
-        # Explicit "Pfandrückgabe -1,50" lines.
-        for match in re.findall(r"Pfandrückgabe\s*(-?\d+,\d+)", purchase_text):
-            value = to_float(match)
-            if value is not None:
-                pfand_savings += abs(value)
-
-        # Otherwise look for calculation lines with a *negative* quantity —
-        # deposit returns appear as e.g. "-3 x 0,25".  Positive-quantity spans
-        # (regular items, kg weights like "0,248 x 3,55") must not match.
-        if pfand_savings == 0:
-            for qty_match, price_match in re.findall(
-                r"(-\d+)\s*x\s*(\d+,\d+)", purchase_text
-            ):
-                qty = to_float(qty_match)
-                price = to_float(price_match)
-                if qty is not None and price is not None:
-                    pfand_savings += abs(qty * price)
-    except Exception:
-        pass
-
-    return pfand_savings
+def _explicit_pfand(purchase_text: str) -> List[float]:
+    """The amounts of the "Pfandrückgabe -1,50" lines in this text."""
+    amounts = re.findall(r"Pfandrückgabe\s*(-?\d+,\d+)", purchase_text)
+    return [abs(to_float(amount, 0.0)) for amount in amounts]
 
 
-def _pfand_outside_items(soup: BeautifulSoup, receipt_data: Dict[str, Any]) -> float:
+def _calculated_pfand(purchase_text: str) -> List[float]:
+    """The amounts of the calculations with a *negative* quantity in this text.
+
+    Deposit returns appear as e.g. "-3 x 0,25".  Positive-quantity spans
+    (regular items, kg weights like "0,248 x 3,55") must not match.
+    """
+    calculations = re.findall(r"(-\d+)\s*x\s*(\d+,\d+)", purchase_text)
+    return [
+        round(abs(to_float(qty, 0.0) * to_float(price, 0.0)), 2)
+        for qty, price in calculations
+    ]
+
+
+def _pfand_outside_items(
+    soup: BeautifulSoup, receipt_data: Dict[str, Any], item_spans: List[Tag]
+) -> float:
     """Record deposit returns in ``saved_pfand``; return the part gross lacks.
 
-    A deposit return printed as a negative article line is already in the
-    gross total, so only what is *not* there may still be subtracted.
+    The gross total holds the lines that became items (``item_spans``), so
+    only deposit returns printed elsewhere may still be subtracted.  That
+    includes an article line too incomplete to become an item.
     """
-    pfand_savings = _sum_pfand_savings(soup)
+    purchase_list = soup.find("span", class_="purchase_list")
+    if not purchase_list:
+        return 0.0
+    # Compared by identity: tags with the same content are equal
+    counted = {id(span) for span in item_spans}
+    outside_text = "".join(
+        # The separator keeps the texts around an item apart
+        "|" if any(id(parent) in counted for parent in text.parents) else text
+        for text in purchase_list.strings
+    )
+    purchase_text = purchase_list.get_text()
+
+    # Calculations count only when no return is printed with its amount.
+    explicit = _explicit_pfand(purchase_text)
+    pfand_savings = sum(explicit or _calculated_pfand(purchase_text))
     if pfand_savings <= 0:
         return 0.0
     receipt_data["saved_pfand"] = to_str(pfand_savings)
-    in_items = -sum(
-        min(to_float(item.get("line_total"), 0.0) or 0.0, 0.0)
+    if explicit:
+        return round(sum(_explicit_pfand(outside_text)), 2)
+
+    # A calculation may also be printed beside the item that it explains.
+    returned = [
+        -(to_float(item.get("line_total"), 0.0) or 0.0)
         for item in receipt_data["items"]
-    )
-    return max(round(pfand_savings - in_items, 2), 0.0)
+    ]
+    missing = 0.0
+    for amount in _calculated_pfand(outside_text):
+        if amount in returned:
+            returned.remove(amount)
+        else:
+            missing += amount
+    return round(missing, 2)
 
 
 def _apply_structural_discounts(
@@ -183,7 +197,7 @@ def parse_receipt_html(
     receipt_data = extract_basic_receipt_info_from_html(
         soup, receipt_id, receipt_date, store, purchase_time
     )
-    receipt_data["items"] = extract_receipt_items_from_html(soup)
+    receipt_data["items"], item_spans = extract_items_and_spans(soup)
 
     # Gross total = the sum of the *printed* line totals.  Recomputing from
     # quantity * unit_price drifts on weighed items (see items_extractor).
@@ -211,7 +225,7 @@ def parse_receipt_html(
     has_discount_markup = bool(
         find_purchase_list(soup).find("span", class_="discount")
     )
-    pfand_extra = _pfand_outside_items(soup, receipt_data)
+    pfand_extra = _pfand_outside_items(soup, receipt_data, item_spans)
     if has_discount_markup:
         total_savings = _apply_structural_discounts(receipt_data, gross) + pfand_extra
     else:

@@ -88,3 +88,70 @@ def test_return_lowers_the_total():
     result = parse(html)  # no amount from the API: computed from items and savings
     assert result["total_price_no_saving"] == "6,83"
     assert result["total_price"] == "6,70"
+
+
+def test_return_does_not_hide_a_deposit_return_outside_the_items():
+    # The deposit return is printed outside the article markup, so only the
+    # RETOURE line is in the gross total already
+    result = parse(receipt([
+        article(1, "0001", "SodastreamCO2-Zylin.", "19,55", "19,55"),
+        article(2, "0002", "RETOURE Sodaw.", "-14,00", "-14,00", "-1"),
+        "<span>Pfandrückgabe   -0,75</span>",
+    ]))
+    assert result["total_price_gross"] == "5,55"
+    assert result["saved_pfand"] == "0,75"
+    assert result["total_price"] == "4,80"
+
+
+def test_deposit_return_among_the_items_is_subtracted_once():
+    result = parse(receipt([
+        article(1, "0001", "Mineralwasser", "1,49", "1,49"),
+        article(2, "0002", "Pfandrückgabe", "0,25", "-0,75", "-3"),
+    ]))
+    assert result["saved_pfand"] == "0,75"
+    assert result["total_price"] == "0,74"
+
+
+def test_return_printed_as_a_calculation_is_subtracted_once():
+    result = parse(receipt([
+        article(1, "0001", "SodastreamCO2-Zylin.", "19,55", "19,55"),
+        article(2, "0002", "RETOURE Sodaw. -1 x 14,00", "14,00", "-14,00", "-1"),
+    ]))
+    assert result["total_price"] == "5,55"
+
+
+def test_calculation_outside_the_article_is_not_another_return():
+    # The plain text repeats what the article line above it already counts
+    for name, price, calculation, total in (
+        ("Pfandrückgabe", "0,25", "-3 x 0,25", "4,25"),
+        ("RETOURE Sodaw.", "-2,00", "-1 x 2,00", "3,00"),
+    ):
+        quantity = calculation.split()[0]
+        amount = "-0,75" if name == "Pfandrückgabe" else "-2,00"
+        result = parse(receipt([
+            article(1, "0001", "Mineralwasser", "5,00", "5,00"),
+            article(2, "0002", name, price, amount, quantity),
+            f"<span>   {calculation}</span>",
+        ]))
+        assert result["total_price"] == total
+
+
+def test_calculation_outside_the_articles_without_an_item_is_subtracted():
+    result = parse(receipt([
+        article(1, "0001", "SodastreamCO2-Zylin.", "19,55", "19,55"),
+        article(2, "0002", "RETOURE Sodaw.", "-14,00", "-14,00", "-1"),
+        "<span>   -3 x 0,25</span>",
+    ]))
+    assert result["saved_pfand"] == "0,75"
+    assert result["total_price"] == "4,80"
+
+
+def test_deposit_return_on_an_article_line_that_is_no_item_is_subtracted():
+    for attributes in ("", ' data-art-id="2" data-art-description="Pfandrückgabe"'):
+        result = parse(receipt([
+            article(1, "0001", "Mineralwasser", "5,00", "5,00"),
+            f'<span class="article" id="purchase_list_line_2"{attributes}>'
+            "Pfandrückgabe   -0,75</span>",
+        ]))
+        assert result["total_price_gross"] == "5,00"
+        assert result["total_price"] == "4,25"
