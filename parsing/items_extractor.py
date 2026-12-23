@@ -1,18 +1,22 @@
 """Extract receipt items — and the discounts attached to them — from HTML."""
 
 import re
-from typing import List, Dict, Any, Optional
+from itertools import groupby
+from typing import List, Dict, Any, Optional, Tuple
 from bs4 import BeautifulSoup, Tag
 
 from .discount_extractor import parse_discount_group
 from .money import to_float, to_str
 
-# A bare price on its own span, e.g. "12,77" (German layout puts the line
-# total in a dedicated css_bold span).
-_BARE_PRICE_RE = re.compile(r"^-?\d+[,.]\d{2}$")
-# A "quantity x unit price" calculation line, e.g. "4,000 x 1,32", or a
-# deposit return "-3 x 0,25".  These are never line totals.
-_CALC_LINE_RE = re.compile(r"\d+[,.]\d+\s*[xX]\s*\d|^\s*-\d+\s*[xX]\s*\d")
+# A bare price on its own span, e.g. "12,77" or "12,77 A" (German layout puts
+# the line total in a dedicated css_bold span).
+_BARE_PRICE_RE = re.compile(r"^(-?\d+[,.]\d{2})\s*[A-ZА-Я]?$")
+# A "quantity x unit price" calculation, e.g. "4,000 x 1,32", or a deposit
+# return "-3 x 0,25".  Its numbers are never line totals.
+_CALCULATION_RE = re.compile(r"-?\d+(?:[,.]\d+)?\s*[xX]\s*-?\d+(?:[,.]\d+)?")
+# A unit price alone on its span, e.g. "EUR/kg 1,99".  Never a line total, but
+# a second price after it is.
+_UNIT_PRICE_RE = re.compile(r"^\D*/\s*(?:kg|кг)\s*\d+[,.]\d{2}\s*[A-ZА-Я]?$", re.IGNORECASE)
 # A line total at the end of the description line, optionally followed by the
 # single-letter tax type, e.g. "БИСКВИТИ КАКАО    5,28 B".  A deposit return
 # prints a negative total.
@@ -26,23 +30,54 @@ def _span_classes(span: Tag) -> List[str]:
     return list(classes)
 
 
-def _span_line_total(span: Tag, bold_layout: bool) -> Optional[str]:
-    """The printed line total carried by this one span, if any.
+def _normalize(text: str) -> str:
+    """Collapse whitespace so printed text and attributes can be compared."""
+    return " ".join(text.split())
 
-    In the bold layout (German) only the css_bold span holds the total; a
-    trailing price on another span is a unit price ("EUR/kg 1,99").
+
+def _article_key(span: Tag) -> Tuple[Optional[str], Optional[str]]:
+    """What identifies the article a span belongs to."""
+    return (span.get("data-art-id"), span.get("data-art-description"))
+
+
+def _text_beside_name(span: Tag) -> str:
+    """The text of a span without the article name it may start with.
+
+    The name can itself look like a price ("Cola 1,25 L") or a calculation.
     """
-    text = span.get_text().strip()
-    if "css_bold" in _span_classes(span):
-        if _BARE_PRICE_RE.match(text):
-            return text.replace(".", ",")
+    name = _normalize(span.get("data-art-description") or "")
+    text = _normalize(span.get_text())
+    return text[len(name):].strip() if text.startswith(name) else text
+
+
+def _bold_total(span: Tag) -> Optional[str]:
+    """The total in a css_bold span of its own (German layout)."""
+    if "css_bold" not in _span_classes(span):
         return None
-    if bold_layout or _CALC_LINE_RE.search(text):
+    match = _BARE_PRICE_RE.search(_text_beside_name(span))
+    return match.group(1).replace(".", ",") if match else None
+
+
+def _trailing_total(span: Tag) -> Optional[str]:
+    """The total that trails the description text (Bulgarian layout)."""
+    text = _text_beside_name(span)
+    if _UNIT_PRICE_RE.search(text):
         return None
-    match = _TRAILING_TOTAL_RE.search(text)
-    if match:
-        return match.group(1).replace(".", ",")
-    return None
+    # Only a price printed after a calculation can be the total
+    match = _TRAILING_TOTAL_RE.search(_CALCULATION_RE.split(text)[-1])
+    return match.group(1).replace(".", ",") if match else None
+
+
+def _span_line_totals(spans: List[Tag]) -> List[Optional[str]]:
+    """The printed line total carried by each of these spans of one article.
+
+    Where one of them has a bold total, a trailing price on another is a unit
+    price.  Other articles on the receipt do not matter for that.
+    """
+    totals = [_bold_total(span) for span in spans]
+    if any(total is not None for total in totals):
+        return totals
+    return [_trailing_total(span) for span in spans]
 
 
 def _extract_line_total(spans: List[Tag]) -> Optional[str]:
@@ -53,23 +88,8 @@ def _extract_line_total(spans: List[Tag]) -> Optional[str]:
     prints as 2,37 while the multiplication gives 2,374.  Summing recomputed
     values drifts away from the receipt total by a cent or more.
     """
-    # German layout: the total sits alone in a bold span.
-    for span in spans:
-        if "css_bold" in _span_classes(span):
-            text = span.get_text().strip()
-            if _BARE_PRICE_RE.match(text):
-                return text.replace(".", ",")
-
-    # Bulgarian layout: the total trails the description text.
-    for span in spans:
-        text = span.get_text().strip()
-        if _CALC_LINE_RE.search(text):
-            continue
-        match = _TRAILING_TOTAL_RE.search(text)
-        if match:
-            return match.group(1).replace(".", ",")
-
-    return None
+    totals = _span_line_totals(spans)
+    return next((total for total in totals if total is not None), None)
 
 
 def _extract_precise_quantity(spans: List[Tag], art_quantity: str) -> str:
@@ -127,7 +147,7 @@ def _determine_unit(spans: List[Tag], art_quantity: str) -> str:
     return "stk"
 
 
-def _group_spans_into_blocks(spans: List[Tag], bold_layout: bool) -> List[List[Tag]]:
+def _group_spans_into_blocks(spans: List[Tag]) -> List[List[Tag]]:
     """
     Group article spans that carry no line id into one span list per item.
 
@@ -139,23 +159,15 @@ def _group_spans_into_blocks(spans: List[Tag], bold_layout: bool) -> List[List[T
     total is a new line too (scanned twice in a row).
     """
     groups: List[List[Tag]] = []
-    previous_key = None
-    block_has_total = False
-    for span in spans:
-        article_key = (span.get("data-art-id"), span.get("data-art-description"))
-        if not groups or article_key != previous_key or block_has_total:
-            groups.append([])
-            previous_key = article_key
-            block_has_total = False
-        if _span_line_total(span, bold_layout) is not None:
-            block_has_total = True
-        groups[-1].append(span)
+    for _, same_article in groupby(spans, key=_article_key):
+        article_spans = list(same_article)
+        starts_item = True
+        for span, total in zip(article_spans, _span_line_totals(article_spans)):
+            if starts_item:
+                groups.append([])
+            groups[-1].append(span)
+            starts_item = total is not None
     return groups
-
-
-def _normalize(text: str) -> str:
-    """Collapse whitespace so printed text and attributes can be compared."""
-    return " ".join(text.split())
 
 
 def _split_run(run: List[List[Tag]], description: str) -> List[List[Tag]]:
@@ -191,9 +203,7 @@ def _split_run(run: List[List[Tag]], description: str) -> List[List[Tag]]:
     return groups
 
 
-def _group_spans_into_items(
-    article_spans: List[Tag], bold_layout: bool = False
-) -> List[List[Tag]]:
+def _group_spans_into_items(article_spans: List[Tag]) -> List[List[Tag]]:
     """
     Group the article spans of a receipt into one span list per purchased item.
 
@@ -211,19 +221,16 @@ def _group_spans_into_items(
         if span.get("data-art-id") and span.get("data-art-description")
     ]
 
-    def key(span: Tag):
-        return (span.get("data-art-id"), span.get("data-art-description"))
-
     if not any(span.get("id") for span in spans):
-        return _group_spans_into_blocks(spans, bold_layout)
+        return _group_spans_into_blocks(spans)
 
     # Printed lines in receipt order: (article, [spans])
     lines: List[Any] = []
     for span in spans:
-        if lines and lines[-1][0] == key(span) and lines[-1][1][-1].get("id") == span.get("id"):
+        if lines and lines[-1][0] == _article_key(span) and lines[-1][1][-1].get("id") == span.get("id"):
             lines[-1][1].append(span)
         else:
-            lines.append((key(span), [span]))
+            lines.append((_article_key(span), [span]))
 
     # Consecutive lines of the same article form a run, which may hold several items
     groups: List[List[Tag]] = []
@@ -258,13 +265,10 @@ def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]
         if not any("article" in _span_classes(s) for s in relevant_spans):
             print("Keine Artikel-Spans gefunden")
             return items
-        bold_layout = any(
-            {"article", "css_bold"} <= set(_span_classes(s)) for s in relevant_spans
-        )
 
         # Each printed receipt line is one item (see _group_spans_into_items).
         groups = _group_spans_into_items(
-            [s for s in relevant_spans if "article" in _span_classes(s)], bold_layout
+            [s for s in relevant_spans if "article" in _span_classes(s)]
         )
         group_of = {id(span): index for index, group in enumerate(groups) for span in group}
         discounts_by_group: Dict[int, List[Dict[str, Any]]] = {}
