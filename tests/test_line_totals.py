@@ -9,6 +9,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from parsing.items_extractor import extract_receipt_items_from_html
+from parsing.receipt_parser import parse_receipt_html
 
 
 def span(art_id, name, unit_price, text, quantity="1", line=None, bold=False):
@@ -100,3 +101,56 @@ def test_adjacent_calculations_with_totals_are_separate_items():
         span("1", name, "0,25", f"{name} -2 x 0,25   -0,50", "-2"),
     )
     assert [i["line_total"] for i in items] == ["-0,75", "-0,50"]
+
+
+def weighed(quantity, total, weight):
+    """A weighed German article without line ids: name, bold total, weight line."""
+    return [
+        span("1", "Zucchini", "1,29", "Zucchini", quantity),
+        span("1", "Zucchini", "1,29", total, quantity, bold=True),
+        span("1", "Zucchini", "1,29", f"  {weight} kg x 1,29   EUR/kg", quantity),
+    ]
+
+
+def test_weight_line_after_the_bold_total_is_not_a_second_item():
+    html = purchase_list(*weighed("0,3", "0,44", "0,340"))
+    result = parse_receipt_html(html, "r", "2026.01.01", 0, "Lidl")
+    assert [(i["quantity"], i["line_total"]) for i in result["items"]] == [("0,340", "0,44")]
+    assert result["total_price_gross"] == "0,44"
+
+
+def test_two_weighings_in_a_row_keep_their_own_weight_lines():
+    items = items_of(*weighed("0,3", "0,44", "0,340"), *weighed("0,5", "0,66", "0,512"))
+    assert [(i["quantity"], i["line_total"]) for i in items] == [
+        ("0,340", "0,44"),
+        ("0,512", "0,66"),
+    ]
+
+
+def test_weight_line_first_starts_a_new_item_after_a_total():
+    # Lidl Bulgaria prints the weight line before the name
+    name = "ДОМАТИ РОМА"
+    items = items_of(
+        span("1", name, "3,55", "0,248 x 3,55", "0,2"),
+        span("1", name, "3,55", f"{name}   0,88 B", "0,2"),
+        span("1", name, "3,55", "0,512 x 3,55", "0,5"),
+        span("1", name, "3,55", f"{name}   1,82 B", "0,5"),
+    )
+    assert [(i["quantity"], i["line_total"]) for i in items] == [
+        ("0,248", "0,88"),
+        ("0,512", "1,82"),
+    ]
+
+
+def test_weight_line_between_two_totals_belongs_to_the_next_item():
+    # Without a bold total the weight line comes before the name, even when
+    # the item above has no weight line
+    items = items_of(
+        span("1", "ДОМАТИ", "1,00", "ДОМАТИ   1,00 B", "1,0"),
+        span("1", "ДОМАТИ", "1,00", "0,512 x 1,00", "0,5"),
+        span("1", "ДОМАТИ", "1,00", "ДОМАТИ   0,51 B", "0,5"),
+    )
+    assert [(i["quantity"], i["line_total"]) for i in items] == [
+        ("1,0", "1,00"),
+        ("0,512", "0,51"),
+    ]

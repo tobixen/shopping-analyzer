@@ -35,6 +35,12 @@ def _normalize(text: str) -> str:
     return " ".join(text.split())
 
 
+def _shows_name(spans: List[Tag], description: str) -> bool:
+    """Whether these spans of one printed line show the article name."""
+    text = _normalize("".join(span.get_text() for span in spans))
+    return _normalize(description) in text
+
+
 def _article_key(span: Tag) -> Tuple[Optional[str], Optional[str]]:
     """What identifies the article a span belongs to."""
     return (span.get("data-art-id"), span.get("data-art-description"))
@@ -156,17 +162,31 @@ def _group_spans_into_blocks(spans: List[Tag]) -> List[List[Tag]]:
     appearing again further down the receipt (a second bottle, a second
     weighing of loose fruit) starts a new block and stays a separate item.
     A printed line ends with its total, so the same article right after a
-    total is a new line too (scanned twice in a row).
+    total is a new line too (scanned twice in a row) -- unless the total is
+    bold and the item began with its name: then the weight line follows the
+    total ("0,340 kg x 1,29 EUR/kg").  Otherwise a weight line comes before
+    its name, so it starts the next item.
     """
     groups: List[List[Tag]] = []
-    for _, same_article in groupby(spans, key=_article_key):
+    for (_, name), same_article in groupby(spans, key=_article_key):
         article_spans = list(same_article)
-        starts_item = True
-        for span, total in zip(article_spans, _span_line_totals(article_spans)):
-            if starts_item:
-                groups.append([])
-            groups[-1].append(span)
-            starts_item = total is not None
+        totals = _span_line_totals(article_spans)
+        has_bold_total = any(_bold_total(span) is not None for span in article_spans)
+        block: List[Tag] = []
+        block_has_total = False
+        for span, total in zip(article_spans, totals):
+            is_trailing_detail = (
+                has_bold_total
+                and total is None
+                and not _shows_name([span], name)
+                and _shows_name(block[:1], name)
+            )
+            if not block or (block_has_total and not is_trailing_detail):
+                block = []
+                groups.append(block)
+                block_has_total = False
+            block.append(span)
+            block_has_total = block_has_total or total is not None
     return groups
 
 
@@ -179,19 +199,14 @@ def _split_run(run: List[List[Tag]], description: str) -> List[List[Tag]]:
     that item: in German receipts they follow the name line, in Bulgarian
     receipts ("0,248 x 3,55") they come before it.
     """
-    name = _normalize(description)
-
-    def is_name_line(line: List[Tag]) -> bool:
-        return name in _normalize("".join(span.get_text() for span in line))
-
-    if sum(is_name_line(line) for line in run) <= 1:
+    if sum(_shows_name(line, description) for line in run) <= 1:
         return [[span for line in run for span in line]]
 
-    details_first = not is_name_line(run[0])
+    details_first = not _shows_name(run[0], description)
     groups: List[List[Tag]] = []
     pending: List[Tag] = []
     for line in run:
-        if is_name_line(line):
+        if _shows_name(line, description):
             groups.append(pending + line)
             pending = []
         elif groups and not details_first:
