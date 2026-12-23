@@ -304,3 +304,44 @@ def test_discount_outside_purchase_list_is_not_attributed():
 </span>"""
     items = extract_receipt_items_from_html(make_soup(html))
     assert items[0]["discounts"] == []
+
+
+def _discounts_of(*discount_spans):
+    """The discounts found on one article followed by these (id, text) spans."""
+    spans = "\n".join(
+        f'<span class="discount" data-promotion-id="{promotion_id}">{text}</span>'
+        for promotion_id, text in discount_spans
+    )
+    html = f"""<span class="purchase_list">
+<span class="article" data-art-id="1" data-unit-price="5,00" data-art-description="A">A    5,00 B</span>
+{spans}
+</span>"""
+    return extract_receipt_items_from_html(make_soup(html))[0]["discounts"]
+
+
+def test_two_discounts_with_the_same_promotion_id_stay_separate():
+    discounts = _discounts_of(
+        ("_DISCOUNT1", "#ОТСТЪПКА 20%   #"),
+        ("_DISCOUNT1", "ОТСТЪПКИ    0,28-B"),
+        ("_DISCOUNT1", "#ОТСТЪПКА 50%   #"),
+        ("_DISCOUNT1", "ОТСТЪПКИ    0,50-B"),
+    )
+    assert [(d["amount"], d["label"], d["percent"]) for d in discounts] == [
+        ("0,28", "ОТСТЪПКА 20%", 20),
+        ("0,50", "ОТСТЪПКА 50%", 50),
+    ]
+
+
+def test_consecutive_discounts_without_promotion_id_stay_separate():
+    discounts = _discounts_of(("", "RABATT 30%   -0,45"), ("", "Aktionsrabatt   -0,14"))
+    assert [(d["amount"], d["label"], d["type"]) for d in discounts] == [
+        ("0,45", "RABATT 30%", "markdown"),
+        ("0,14", "Aktionsrabatt", "other"),
+    ]
+
+
+def test_label_after_the_amount_belongs_to_the_same_discount():
+    discounts = _discounts_of(("P1", "ОТСТЪПКИ    0,24-B"), ("P1", "#Lidl Plus купон  #"))
+    assert [(d["amount"], d["label"], d["type"]) for d in discounts] == [
+        ("0,24", "Lidl Plus купон", "lidlplus_coupon"),
+    ]

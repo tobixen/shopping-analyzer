@@ -5,7 +5,7 @@ from itertools import groupby
 from typing import List, Dict, Any, Optional, Tuple
 from bs4 import BeautifulSoup, Tag
 
-from .discount_extractor import parse_discount_group
+from .discount_extractor import parse_discount_group, split_discount_spans
 from .money import to_float, to_str
 
 # A bare price on its own span, e.g. "12,77" or "12,77 A" (German layout puts
@@ -293,10 +293,10 @@ def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]
         pending_promotion: Optional[str] = None
 
         def flush_discount() -> None:
-            """Finish the discount group being accumulated, if any."""
+            """Finish the discounts being accumulated, if any."""
             nonlocal pending_discount, pending_promotion
-            if pending_discount:
-                discount = parse_discount_group(pending_discount)
+            for discount_spans in split_discount_spans(pending_discount):
+                discount = parse_discount_group(discount_spans)
                 if discount and current_group is not None:
                     discounts_by_group.setdefault(current_group, []).append(discount)
                 elif discount:

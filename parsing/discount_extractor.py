@@ -65,8 +65,33 @@ def classify_discount(promotion_id: str, label: str) -> str:
     return "other"
 
 
+def split_discount_spans(spans: List[Tag]) -> List[List[Tag]]:
+    """Split consecutive discount spans into one span list per discount.
+
+    Every discount prints exactly one amount, normally below its label, so an
+    amount ends a discount.  The promotion id alone does not separate them:
+    the same promotion can apply twice, and some receipts carry no ids.
+    Spans after the last amount belong to the last discount.
+    """
+    # One printed amount per discount is an assumption: a label that repeats
+    # the amount ("#Coupon -0,50 EUR#") would be counted as a second discount.
+    # No such receipt is known.
+    groups: List[List[Tag]] = []
+    pending: List[Tag] = []
+    for span in spans:
+        pending.append(span)
+        if _AMOUNT_RE.search(span.get_text()):
+            groups.append(pending)
+            pending = []
+    if pending and groups:
+        groups[-1].extend(pending)
+    elif pending:
+        groups.append(pending)
+    return groups
+
+
 def parse_discount_group(spans: List[Tag]) -> Optional[Dict[str, Any]]:
-    """Build a single discount dict from the spans sharing one promotion id.
+    """Build a single discount dict from its spans (see split_discount_spans).
 
     Returns None when no monetary amount can be found, so that decorative or
     unparsable discount lines never silently count as a zero discount.
