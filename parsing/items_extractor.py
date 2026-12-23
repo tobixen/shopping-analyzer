@@ -259,6 +259,15 @@ def _group_spans_into_items(article_spans: List[Tag]) -> List[List[Tag]]:
     return groups
 
 
+def find_purchase_list(soup: BeautifulSoup) -> Tag:
+    """The part of the receipt that lists the purchased items.
+
+    Only discounts printed here are line discounts: one in the summary or the
+    footer must not land on the last article.
+    """
+    return soup.find("span", class_="purchase_list") or soup
+
+
 def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]:
     """Extract items with their per-line discounts.
 
@@ -268,12 +277,9 @@ def extract_receipt_items_from_html(soup: BeautifulSoup) -> List[Dict[str, Any]]
     """
     items: List[Dict[str, Any]] = []
     try:
-        # Only the purchase list: a discount in the summary or footer is not
-        # a line discount and must not land on the last article.
-        container = soup.find("span", class_="purchase_list") or soup
         relevant_spans = [
             span
-            for span in container.find_all("span")
+            for span in find_purchase_list(soup).find_all("span")
             if {"article", "discount"} & set(_span_classes(span))
         ]
 

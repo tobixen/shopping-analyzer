@@ -28,7 +28,7 @@ from typing import Dict, Any, Optional, Tuple
 from bs4 import BeautifulSoup
 
 from .info_extractor import extract_basic_receipt_info_from_html
-from .items_extractor import extract_receipt_items_from_html
+from .items_extractor import extract_receipt_items_from_html, find_purchase_list
 from .money import to_float, to_str
 
 
@@ -141,7 +141,7 @@ def _apply_legacy_savings(
 ) -> float:
     """Sum the savings found by the German text-based extraction.
 
-    Used only when the receipt HTML carries no ``span.discount`` markup.
+    Used only when the purchase list carries no ``span.discount`` markup.
     ``saved_amount`` already includes the RABATT sticker amounts, so
     ``sticker_discount_amount`` (their breakdown) is not added again.
     """
@@ -207,8 +207,10 @@ def parse_receipt_html(
         receipt_data["total_price_no_saving"] = to_str(gross)
 
     # Prefer the structural per-line discounts; fall back to the legacy
-    # German text heuristics only when the receipt has no discount markup.
-    has_discount_markup = bool(soup.find("span", class_="discount"))
+    # German text heuristics only when the purchase list has no discount markup.
+    has_discount_markup = bool(
+        find_purchase_list(soup).find("span", class_="discount")
+    )
     pfand_extra = _pfand_outside_items(soup, receipt_data)
     if has_discount_markup:
         total_savings = _apply_structural_discounts(receipt_data, gross) + pfand_extra

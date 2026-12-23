@@ -345,3 +345,17 @@ def test_label_after_the_amount_belongs_to_the_same_discount():
     assert [(d["amount"], d["label"], d["type"]) for d in discounts] == [
         ("0,24", "Lidl Plus купон", "lidlplus_coupon"),
     ]
+
+
+def test_discount_markup_outside_purchase_list_keeps_the_printed_savings():
+    """Discount markup in the summary says nothing about the item lines."""
+    html = """<span class="purchase_list">
+<span class="article" data-art-id="1" data-unit-price="5,00" data-art-description="A">A    5,00 B</span>
+<span>Preisvorteil    -0,50</span>
+</span><span class="purchase_summary">
+<span class="discount" data-promotion-id="X1">Rabatte    -0,75</span>
+</span><span class="vat_info">Mit Lidl Plus 0,25 EUR gespart</span>"""
+    data = parse_receipt_html(html, "r", "2026.01.01", 0, "s")
+    assert data["saved_amount"] == "0,50"
+    assert data["lidlplus_saved_amount"] == "0,25"
+    assert data["total_price"] == "4,25"
