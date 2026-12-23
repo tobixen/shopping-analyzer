@@ -108,7 +108,7 @@ def get_receipt_details_and_html(
             }
         else:
             store = raw_store or "Unknown"
-            store_details = {"name": store} if store else {}
+            store_details = {"name": raw_store} if raw_store else {}
 
         # Log any fields in the API response that we don't currently use,
         # so we can discover richer data the server may provide.
@@ -119,7 +119,6 @@ def get_receipt_details_and_html(
             # presentational / low-value fields confirmed by inspection
             "sequenceNumber", "workstation", "isDeleted",
             "logoUrl", "showCopy", "collectingModel",
-            "returnTickets", "coupons",
         }
         unknown_keys = set(ticket_data.keys()) - known_keys
         if unknown_keys:
@@ -134,7 +133,7 @@ def get_receipt_details_and_html(
 
         # Also log top-level keys outside the ticket wrapper (if any)
         if "ticket" in data:
-            outer_unknown = set(data.keys()) - {"ticket"}
+            outer_unknown = set(data.keys()) - {"ticket", "coupons", "returnTickets"}
             if outer_unknown:
                 print(f"  [API discovery] outer response keys: {sorted(outer_unknown)}")
 
